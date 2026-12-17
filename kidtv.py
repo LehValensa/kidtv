@@ -5,11 +5,14 @@ Runs as a root systemd service, so the kid (a normal user) can neither stop it
 nor edit its state. It talks to the kid's session D-Bus through `runuser`,
 and pauses Chrome whenever playback is not allowed:
   - inside the quiet windows (sleep / nap), or
-  - after the daily allowance has been used up.
-Only seconds of *actual playback* are counted.
+  - after the daily allowance has been used up, or
+  - during a rest break (eye rest): after each watching slice (default 20 min)
+    playback is paused for a rest time (default 15 min).
+Only seconds of *actual playback* are counted. Rest time does not use up the
+allowance.
 
 A small web page (default port 8731) lets a parent see the status, add time,
-lift quiet times and change all settings from a phone.
+lift quiet times, end a break early and change all settings from a phone.
 
 Usage:
   kidtv run             daemon + web page (used by the systemd unit)
@@ -19,6 +22,9 @@ Usage:
   sudo kidtv unlock [MIN]   ignore quiet windows for MIN minutes (default 60)
   sudo kidtv lock           cancel unlock
   sudo kidtv reset          set today's used time back to 0
+  sudo kidtv skip-break     end the running rest break now (starts a fresh slice)
+  sudo kidtv extend-slice [MIN]   make the current watching slice MIN minutes
+                            longer (default 5; not during a break)
 
 Environment (set in the systemd unit):
   KIDTV_PORT   web port           (default 8731)
@@ -59,7 +65,11 @@ DEFAULTS = {
     "blocked_windows": ["21:00-07:00",         # sleep
                         "13:00-15:00"],        # nap
     "warn_at_min": [10, 2],                    # popup when this many minutes left
-    "escalate": False,                         # close Chrome if kid keeps pressing play
+    "breaks_enabled": True,                    # eye-rest breaks between watching slices
+    "watch_slice_min": 20,                     # watch this long, then rest...
+    "rest_min": 15,                            # ...for this long
+    "break_warn_min": 2,                       # popup this many minutes before a break (0 = none)
+    "escalate": False,                      # close Chrome if kid keeps pressing play
     "escalate_after_pauses": 5,
     "chrome_process": "chrome",                # `pkill -x` name (Chromium: "chromium")
 }
@@ -83,7 +93,10 @@ def _atomic_write(path, text):
 
 # ------------------------------------------------------------------- state
 def _fresh(day):
-    return {"date": day, "used": 0.0, "bonus_min": 0, "unlock_until": 0.0}
+    return {"date": day, "used": 0.0, "bonus_min": 0, "unlock_until": 0.0,
+            "slice_used": 0.0,       # seconds played in the current watching slice
+            "slice_bonus_min": 0,    # parent's "+5 min" on the current slice
+            "break_until": 0.0}      # epoch time when the running break ends
 
 
 def load():
@@ -176,6 +189,20 @@ def validate_config(data, check_user=True):
         raise ValueError("Warning times must be whole numbers of minutes")
     cfg["warn_at_min"] = sorted((w for w in warns if w > 0), reverse=True)
 
+    cfg["breaks_enabled"] = bool(cfg["breaks_enabled"])
+    for key, label, lo, hi in (("watch_slice_min", "Watch slice", 1, 480),
+                               ("rest_min", "Rest time", 1, 480),
+                               ("break_warn_min", "Break warning", 0, 60)):
+        try:
+            val = int(cfg[key])
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} must be a whole number of minutes")
+        if not lo <= val <= hi:
+            raise ValueError(f"{label} must be between {lo} and {hi} minutes")
+        cfg[key] = val
+    if cfg["break_warn_min"] >= cfg["watch_slice_min"]:
+        raise ValueError("Break warning must be shorter than the watch slice")
+
     cfg["escalate"] = bool(cfg["escalate"])
     try:
         pauses = int(cfg["escalate_after_pauses"])
@@ -244,7 +271,15 @@ def block_reason(st, pending, now, cfg):
                 return f"quiet time {fmt_window(s, e)}"
     if st["used"] + pending >= allowance_sec(st, cfg):
         return "daily allowance used up"
+    # Rest break. Parent's "extend" / "unlock" do not skip it; only skip-break does.
+    if cfg["breaks_enabled"] and time.time() < st["break_until"]:
+        return f"rest time until {datetime.fromtimestamp(st['break_until']):%H:%M}"
     return None
+
+
+def slice_sec(st, cfg):
+    """Length of the current watching slice, including the parent's bonus."""
+    return max(1, cfg["watch_slice_min"] + st["slice_bonus_min"]) * 60
 
 
 def fmt(sec):
@@ -263,6 +298,11 @@ def status_dict():
         "left_sec": int(max(0, allowance - used)),
         "bonus_min": st["bonus_min"],
         "unlock_left_sec": int(max(0, st["unlock_until"] - time.time())),
+        "breaks_enabled": cfg["breaks_enabled"],
+        "slice_used_sec": int(st["slice_used"] + LIVE["pending"]),
+        "slice_len_sec": slice_sec(st, cfg),
+        "break_left_sec": (int(max(0, st["break_until"] - time.time()))
+                           if cfg["breaks_enabled"] else 0),
         "blocked": block_reason(st, LIVE["pending"], now, cfg),
         "playing": LIVE["playing"],
         "players": LIVE["players"],
@@ -289,6 +329,24 @@ def do_reset():
     update(lambda s: s.__setitem__("used", 0.0))
     LIVE["pending"] = 0.0
     log("used time reset to 0")
+
+
+def do_skip_break():
+    """End the running break now; the kid gets a fresh watching slice."""
+    if time.time() >= load()["break_until"]:
+        raise ValueError("No break is running")
+    update(lambda s: s.update(break_until=0.0, slice_used=0.0, slice_bonus_min=0))
+    log("rest break ended by parent")
+
+
+def do_extend_slice(minutes):
+    """Make the current watching slice longer (not possible during a break)."""
+    if not load_config()["breaks_enabled"]:
+        raise ValueError("Rest breaks are switched off")
+    if time.time() < load()["break_until"]:
+        raise ValueError("A break is running - use 'End break now' to start a new slice")
+    update(lambda s: s.__setitem__("slice_bonus_min", s["slice_bonus_min"] + minutes))
+    log(f"current slice made {minutes} min longer")
 
 
 # ----------------------------------------------------------------- players
@@ -335,66 +393,114 @@ def notify(user, msg):
 
 
 # ------------------------------------------------------------------ daemon
+class Watcher:
+    """One polling step at a time (so the logic can be tested without sleeping)."""
+
+    def __init__(self):
+        self.last = time.monotonic()
+        self.pauses = deque()
+        self.warned = set()          # allowance warnings already shown
+        self.slice_warned = False    # "rest time soon" already shown for this slice
+        self.last_notice = 0.0
+
+    def flush(self, cfg):
+        """Write the not-yet-saved playing seconds to the state file."""
+        p, LIVE["pending"] = LIVE["pending"], 0.0
+        if p > 0:
+            def add(s):
+                s["used"] += p
+                if cfg["breaks_enabled"]:
+                    s["slice_used"] += p
+            update(add)
+
+    def start_break(self, cfg):
+        """The watching slice is over: save the time, start a fresh break."""
+        p, LIVE["pending"] = LIVE["pending"], 0.0
+        until = time.time() + cfg["rest_min"] * 60
+
+        def begin(s):
+            s["used"] += p
+            s["slice_used"] = 0.0
+            s["slice_bonus_min"] = 0
+            s["break_until"] = until
+        update(begin)
+        self.slice_warned = False
+        log(f"rest break started for {cfg['rest_min']} min")
+
+    def step(self, now_m, now=None):
+        now = now or datetime.now()
+        cfg = load_config()
+        user = cfg["kid_user"]
+        dt = min(now_m - self.last, 5.0)
+        self.last = now_m
+        st = load()
+        reason = block_reason(st, LIVE["pending"], now, cfg)
+        players = chrome_players(user)
+        playing = [p for p in players if player_status(user, p) == "Playing"]
+        LIVE["players"] = len(players)
+        LIVE["playing"] = bool(playing)
+
+        if playing and not reason:
+            LIVE["pending"] += dt
+            allow_left = allowance_sec(st, cfg) - st["used"] - LIVE["pending"]
+            self.warned = {w for w in self.warned if allow_left <= w * 60}  # re-arm after extend
+            for w in cfg["warn_at_min"]:
+                if allow_left <= w * 60 and w not in self.warned:
+                    self.warned.add(w)
+                    notify(user, f"About {max(1, round(allow_left / 60))} min of TV left.")
+
+            if cfg["breaks_enabled"]:
+                slice_left = slice_sec(st, cfg) - st["slice_used"] - LIVE["pending"]
+                warn = cfg["break_warn_min"] * 60
+                if slice_left > warn:
+                    self.slice_warned = False            # re-arm (new slice, or "+5 min")
+                elif warn > 0 and not self.slice_warned and allow_left > slice_left > 0:
+                    # (no warning if the allowance ends first: no break will follow)
+                    self.slice_warned = True
+                    notify(user, f"About {max(1, round(slice_left / 60))} min until rest time.")
+                if slice_left <= 0 and allow_left > 0:
+                    self.start_break(cfg)
+                    reason = block_reason(load(), 0.0, now, cfg)   # now "rest time ..."
+
+        if playing and reason:
+            for p in playing:
+                pause(user, p)
+            log(f"paused {playing}: {reason}")
+            self.pauses.append(now_m)
+            while self.pauses and now_m - self.pauses[0] > ESCALATE_WINDOW_SEC:
+                self.pauses.popleft()
+            if now_m - self.last_notice > 30:
+                if reason.startswith("rest time"):
+                    notify(user, f"Rest time! TV is back at {reason.rsplit(' ', 1)[-1]}.")
+                else:
+                    notify(user, f"TV time is over ({reason}).")
+                self.last_notice = now_m
+            if cfg["escalate"] and len(self.pauses) >= cfg["escalate_after_pauses"]:
+                log("kid keeps resuming playback - closing Chrome")
+                subprocess.run(["pkill", "-u", user, "-x", cfg["chrome_process"]])
+                self.pauses.clear()
+
+        if LIVE["pending"] >= 10 or (LIVE["pending"] > 0 and not playing):
+            self.flush(cfg)
+
+
 def cmd_run():
     cfg = load_config()
     try:
         pwd.getpwnam(cfg["kid_user"])
     except KeyError:
         log(f"WARNING: user '{cfg['kid_user']}' does not exist - fix it on the web page")
+    breaks = (f"breaks {cfg['watch_slice_min']}/{cfg['rest_min']} min"
+              if cfg["breaks_enabled"] else "breaks off")
     log(f"kidtv started: user '{cfg['kid_user']}', {cfg['daily_allowance_min']} min/day, "
-        f"quiet {cfg['blocked_windows']}")
+        f"quiet {cfg['blocked_windows']}, {breaks}")
     start_web()
 
-    last = time.monotonic()
-    pauses = deque()
-    warned = set()
-    last_notice = 0.0
-
-    def flush():
-        p, LIVE["pending"] = LIVE["pending"], 0.0
-        if p > 0:
-            update(lambda s: s.__setitem__("used", s["used"] + p))
-
+    watcher = Watcher()
     while True:
         time.sleep(POLL_SECONDS)
         try:
-            cfg = load_config()
-            user = cfg["kid_user"]
-            now_m = time.monotonic()
-            dt = min(now_m - last, 5.0)
-            last = now_m
-            st = load()
-            reason = block_reason(st, LIVE["pending"], datetime.now(), cfg)
-            players = chrome_players(user)
-            playing = [p for p in players if player_status(user, p) == "Playing"]
-            LIVE["players"] = len(players)
-            LIVE["playing"] = bool(playing)
-
-            if playing and reason:
-                for p in playing:
-                    pause(user, p)
-                log(f"paused {playing}: {reason}")
-                pauses.append(now_m)
-                while pauses and now_m - pauses[0] > ESCALATE_WINDOW_SEC:
-                    pauses.popleft()
-                if now_m - last_notice > 30:
-                    notify(user, f"TV time is over ({reason}).")
-                    last_notice = now_m
-                if cfg["escalate"] and len(pauses) >= cfg["escalate_after_pauses"]:
-                    log("kid keeps resuming playback - closing Chrome")
-                    subprocess.run(["pkill", "-u", user, "-x", cfg["chrome_process"]])
-                    pauses.clear()
-            elif playing:
-                LIVE["pending"] += dt
-                left = allowance_sec(st, cfg) - st["used"] - LIVE["pending"]
-                warned = {w for w in warned if left <= w * 60}   # re-arm after extend
-                for w in cfg["warn_at_min"]:
-                    if left <= w * 60 and w not in warned:
-                        warned.add(w)
-                        notify(user, f"About {max(1, round(left / 60))} min of TV left.")
-
-            if LIVE["pending"] >= 10 or (LIVE["pending"] > 0 and not playing):
-                flush()
+            watcher.step(time.monotonic())
         except Exception as exc:     # keep the daemon alive no matter what
             log(f"error: {exc!r}")
 
@@ -455,6 +561,10 @@ class Handler(BaseHTTPRequestHandler):
                 do_lock()
             elif path == "/api/reset":
                 do_reset()
+            elif path == "/api/skip-break":
+                do_skip_break()
+            elif path == "/api/extend-slice":
+                do_extend_slice(_minutes(data, 1, 120))
             elif path == "/api/config":
                 save_config(data)
             else:
@@ -501,6 +611,7 @@ h2{font-size:1rem;margin:0 0 10px}
 button,input,textarea{font:inherit;color:var(--fg)}
 button{flex:1 1 28%;padding:12px 8px;border-radius:10px;border:1px solid var(--bd);background:var(--card);cursor:pointer}
 button:active{opacity:.6}
+button:disabled{opacity:.4;cursor:default}
 button.p{background:var(--acc);border-color:var(--acc);color:#fff}
 button.d{color:var(--bad)}
 input[type=text],input[type=number],textarea{width:100%;padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--bg)}
@@ -518,6 +629,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
   <div class="big" id="left">–</div>
   <div class="mut">left today · used <span id="used">–</span> of <span id="allow">–</span></div>
   <div class="bar"><i id="barfill"></i></div>
+  <div id="slice"></div>
   <div class="mut" id="extra"></div>
 </div>
 
@@ -532,6 +644,15 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
     <input class="n" id="cm" type="number" inputmode="numeric" value="10" min="1" max="1440">
     <button onclick="custom(1)">Add</button>
     <button class="d" onclick="custom(-1)">Remove</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Rest breaks</h2>
+  <div class="mut">Eye rest between watching slices:</div>
+  <div class="row">
+    <button id="btnskip" onclick="act('/api/skip-break',{},'Break ended - new slice started')">End break now</button>
+    <button id="btnplus" onclick="act('/api/extend-slice',{minutes:5},'Slice made 5 min longer')">+5 min watching</button>
   </div>
 </div>
 
@@ -566,6 +687,15 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
     <input type="text" id="warn_at_min" name="warn_at_min" autocomplete="off">
     <div class="hint">Comma separated, e.g. 10, 2. Leave empty for no warnings.</div>
 
+    <label class="c"><input type="checkbox" id="breaks_enabled" name="breaks_enabled"> Rest breaks (eye rest)</label>
+    <label for="watch_slice_min">Watch slice (minutes)</label>
+    <input type="number" id="watch_slice_min" name="watch_slice_min" inputmode="numeric" min="1" max="480">
+    <label for="rest_min">Rest time after each slice (minutes)</label>
+    <input type="number" id="rest_min" name="rest_min" inputmode="numeric" min="1" max="480">
+    <label for="break_warn_min">Warn before a break (minutes)</label>
+    <input type="number" id="break_warn_min" name="break_warn_min" inputmode="numeric" min="0" max="60">
+    <div class="hint">0 = no warning. Must be shorter than the watch slice.</div>
+
     <label class="c"><input type="checkbox" id="escalate" name="escalate"> Close Chrome if the kid keeps pressing play</label>
     <label for="escalate_after_pauses">...after this many pauses within a minute</label>
     <input type="number" id="escalate_after_pauses" name="escalate_after_pauses" inputmode="numeric" min="2" max="50">
@@ -582,6 +712,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
 <script>
 const $=s=>document.querySelector(s);
 const fmt=s=>{s=Math.max(0,Math.round(s));return Math.floor(s/3600)+'h '+String(Math.floor(s%3600/60)).padStart(2,'0')+'m'};
+const mmss=s=>{s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')};
 let tt;
 function toast(msg,bad){const t=$('#toast');t.textContent=msg;t.className='show'+(bad?' bad':'');clearTimeout(tt);tt=setTimeout(()=>{t.className=''},2500)}
 async function call(path,body){
@@ -599,6 +730,12 @@ function render(s){
   const b=$('#state');
   if(s.blocked){b.textContent='⛔ Blocked: '+s.blocked;b.className='badge bad'}
   else{b.textContent='✅ TV allowed';b.className='badge ok'}
+  const sl=$('#slice');
+  if(!s.breaks_enabled)sl.textContent='';
+  else if(s.break_left_sec>0)sl.textContent='😴 Rest break: '+mmss(s.break_left_sec)+' left';
+  else sl.textContent='👀 Watching slice: '+mmss(s.slice_used_sec)+' of '+mmss(s.slice_len_sec);
+  $('#btnskip').disabled=!(s.break_left_sec>0);
+  $('#btnplus').disabled=!(s.breaks_enabled&&s.break_left_sec<=0);
   const x=[s.playing?'▶ playing now':'⏸ not playing','Chrome players: '+s.players];
   if(s.unlock_left_sec>0)x.push('quiet times off for '+fmt(s.unlock_left_sec));
   if(s.bonus_min)x.push('bonus today: '+(s.bonus_min>0?'+':'')+s.bonus_min+' min');
@@ -614,6 +751,10 @@ function fillCfg(c){
   f.daily_allowance_min.value=c.daily_allowance_min;
   f.blocked_windows.value=c.blocked_windows.join('\n');
   f.warn_at_min.value=c.warn_at_min.join(', ');
+  f.breaks_enabled.checked=c.breaks_enabled;
+  f.watch_slice_min.value=c.watch_slice_min;
+  f.rest_min.value=c.rest_min;
+  f.break_warn_min.value=c.break_warn_min;
   f.escalate.checked=c.escalate;
   f.escalate_after_pauses.value=c.escalate_after_pauses;
   f.chrome_process.value=c.chrome_process;
@@ -639,6 +780,10 @@ $('#cfg').addEventListener('submit',e=>{
     daily_allowance_min:Number(f.daily_allowance_min.value),
     blocked_windows:f.blocked_windows.value,
     warn_at_min:f.warn_at_min.value,
+    breaks_enabled:f.breaks_enabled.checked,
+    watch_slice_min:Number(f.watch_slice_min.value),
+    rest_min:Number(f.rest_min.value),
+    break_warn_min:Number(f.break_warn_min.value),
     escalate:f.escalate.checked,
     escalate_after_pauses:Number(f.escalate_after_pauses.value),
     chrome_process:f.chrome_process.value.trim()
@@ -659,6 +804,13 @@ def cmd_status():
     print(f"Allowance  : {fmt(s['allowance_sec'])} "
           f"({cfg['daily_allowance_min']} + {s['bonus_min']} bonus min)")
     print(f"Left       : {fmt(s['left_sec'])}")
+    if not s["breaks_enabled"]:
+        print("Rest breaks: off")
+    elif s["break_left_sec"] > 0:
+        print(f"Rest break : {s['break_left_sec'] // 60}:{s['break_left_sec'] % 60:02d} left")
+    else:
+        print(f"Slice      : {s['slice_used_sec'] // 60} of {s['slice_len_sec'] // 60} min "
+              f"({cfg['rest_min']} min rest after it)")
     if s["unlock_left_sec"] > 0:
         print(f"Quiet windows lifted for another {fmt(s['unlock_left_sec'])}")
     print(f"Right now  : {'BLOCKED - ' + s['blocked'] if s['blocked'] else 'playback allowed'}")
@@ -666,8 +818,9 @@ def cmd_status():
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
+    default = {"extend": 60, "unlock": 60, "extend-slice": 5}.get(cmd)
     try:
-        arg = int(argv[2]) if len(argv) > 2 else 60
+        arg = int(argv[2]) if len(argv) > 2 else default
     except ValueError:
         sys.exit("Minutes must be a whole number.")
     try:
@@ -684,10 +837,18 @@ def main(argv):
             do_lock()
         elif cmd == "reset":
             do_reset()
+        elif cmd == "skip-break":
+            do_skip_break()
+        elif cmd == "extend-slice":
+            if not 1 <= arg <= 120:
+                sys.exit("Minutes must be between 1 and 120.")
+            do_extend_slice(arg)
         else:
             sys.exit(__doc__)
     except PermissionError:
         sys.exit("Permission denied - run this command with sudo.")
+    except ValueError as exc:
+        sys.exit(str(exc))
 
 
 if __name__ == "__main__":
