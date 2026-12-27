@@ -14,5 +14,5 @@ jobs:
       - name: Deploy application
         run: |
           echo "Deploying to production..."
-          # Add your actual deployment commands here
+          #  Add your actual deployment commands here
           ${HOME}/bin/_kidtv_deploy
