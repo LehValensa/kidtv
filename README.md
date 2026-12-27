@@ -1,5 +1,7 @@
 # kidtv - Chrome TV time limiter for Ubuntu
 
+**Release: 2026.12.20.2** (see [Release id](#release-id))
+
 > **AI-generated project.** The code and this documentation were written by an AI assistant (Claude, by Anthropic) in a conversation with the project owner. The prompts that produced it are listed in the [Prompt log](#prompt-log). The service runs as root, so read the code before installing it on your own machine.
 
 Limits how long a child can watch video in Chrome (YouTube, YouTube Kids, anything that plays media) on an Ubuntu machine, without touching the network. The machine can keep working as a media server while the child's playback is paused when time is up.
@@ -32,7 +34,8 @@ The child should not watch the whole allowance in one go. `kidtv` splits it into
 - **After the break** a fresh slice starts.
 - **The last slice can be shorter.** If less allowance is left than a full slice, the allowance simply runs out and no break is started at the very end.
 - **Parent actions do not skip a break.** "Add time" and "lift quiet windows" leave the break running. Use **End break now** to end it early (this starts a fresh slice), or **+5 min watching** to make the current slice longer (the extra time applies to that one slice only, and cannot be used during a break).
-- **Idle time is not rest.** Only a real break resets the slice. If the child stops watching for a while, the slice stays as it was and continues later. Quiet windows work the same way within a day.
+- **A long pause by the child counts as rest too.** If the child pauses the video himself and plays nothing for a whole rest time (15 minutes by default), for example during lunch or a quiet window, the unfinished slice is dropped and a fresh one starts with the next playback. A shorter pause does not reset anything: the slice simply continues. The time already watched stays in "used today".
+- **Rest time never uses up the allowance.** Only seconds of real playback are counted, so "left today" stays the same during a break and during any pause.
 - **Survives restarts.** The slice counter and the running break are saved, so restarting the service or the machine does not give a free slice.
 - **Each day starts fresh**: a new day has a fresh slice and no break, like the used time.
 - **"Close Chrome if the kid keeps pressing play"** also counts the pauses made during a break.
@@ -92,6 +95,7 @@ sudo install -m 755 kidtv.py /usr/local/bin/kidtv
 sudo cp kidtv.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl restart kidtv
+kidtv version        # should show the release id of the files you copied
 ```
 
 Settings and today's counters are kept.
@@ -119,12 +123,15 @@ Open `http://<server-ip>:8731/` and bookmark it on your phone. It refreshes ever
 | Sleep / nap times | Lift the quiet windows for 30 min, 1 h or 2 h; switch them back on; reset today's used time |
 | Settings | All options from the table below |
 
+**Yellow cards show what to use.** A card is highlighted yellow and marked "active now" while its event is blocking TV: **Add time today** when the daily allowance is used up, **Rest breaks** during a rest break, **Sleep / nap times** inside a quiet window. Several cards can be yellow at once (for example a break inside the nap window), and the status badge at the top then lists every reason. If the child asks for more TV, just use the yellow card(s): when more than one is yellow, each blocking reason has to be dealt with.
+
 "Add time" bonuses and "lift quiet windows" apply to **today only**. Used time and bonuses reset at midnight.
 
 ## Command line
 
 ```bash
 kidtv status            # used / left today, blocked or not
+kidtv version           # the release id, for example "kidtv 2026.12.20.2"
 sudo kidtv extend 60    # +60 minutes today (a negative number removes time)
 sudo kidtv unlock 90    # ignore the quiet windows for 90 minutes
 sudo kidtv lock         # cancel unlock
@@ -194,7 +201,7 @@ Other endpoints:
 | `/api/skip-break` | POST | `{}` (error 400 if no break is running) |
 | `/api/extend-slice` | POST | `{"minutes": 5}` (1-120; error 400 during a break or when breaks are off) |
 
-`/api/status` also reports `breaks_enabled`, `slice_used_sec`, `slice_len_sec` and `break_left_sec`.
+`/api/status` also reports `blocked_by` (a list with any of `quiet`, `allowance`, `break`), `reasons` (the matching texts), `release`, `breaks_enabled`, `slice_used_sec`, `slice_len_sec` and `break_left_sec`.
 
 POST requests must have `Content-Type: application/json`.
 
@@ -237,6 +244,14 @@ This is designed for a small child, not a determined teenager.
 - It pauses; it cannot stop a child from pressing play again. Enable *Close Chrome if the kid keeps pressing play* if that happens.
 - Time is counted per day on this machine. Other devices are not counted.
 - Counting needs the service to be running. If the machine is off, nothing is counted.
+
+## Release id
+
+Every file of the project carries the same release id: `kidtv.py`, `kidtv.service` and `README.md`.
+
+- **Format:** `YYYY.MM.DD.N` (calendar versioning): the release date, plus a number that counts the releases made on that date, starting at 1. For example `2026.12.20.2` is the second release made on 20 December 2026 (the first one that day ended in `.1`).
+- **Where to see it:** `kidtv version`, the footer of the web page, `release` in `/api/status`, and the first line of `journalctl -u kidtv` after a start.
+- **Where it is written:** at the top of `kidtv.service` and `README.md`, and in `kidtv.py` as `RELEASE` (and in its docstring). A new release changes all of them together.
 
 ## Prompt log
 
@@ -328,4 +343,26 @@ Questions:
 5 - keep it
 
 Please update and give me zip.
+```
+
+### Prompt 12
+
+```text
+Please add release id into each file of the project, including README.md. Compose release id using date and incremental number, may be something else that commonly used in release id.
+```
+
+### Prompt 13
+
+```text
+Ok, I installed new release into production. So far, it works.
+A few notes about possible bugs:
+1) Please ensure that "left today" time does not include "rest breaks" time.
+2) If kid pressed "pause" by himself and consequent break is over, a new slice should start, not old slice continued. So kid will watch full slice until next break, instead of watching couple of minutes and then having a big break again.
+```
+
+### Prompt 14
+
+```text
+New feature request: highlight one of, or combination of, whatever event has happened:
+"rest breaks", "sleep/nap times", "Add time today" by yellow color. So it will be easier to find what time should be added if kid asks for extra time. Now only first row shows what is happening now (break, sleep time, or total time is over), then user should find corresponding button, which is inconvenient.
 ```

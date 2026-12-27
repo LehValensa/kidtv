@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """kidtv - limit Chrome video playback for one Linux user (MPRIS / playerctl).
+Release: 2026.12.20.2
 
 Runs as a root systemd service, so the kid (a normal user) can neither stop it
 nor edit its state. It talks to the kid's session D-Bus through `runuser`,
@@ -17,6 +18,7 @@ lift quiet times, end a break early and change all settings from a phone.
 Usage:
   kidtv run             daemon + web page (used by the systemd unit)
   kidtv status          used / left today and whether playback is allowed now
+  kidtv version         print the release id
   sudo kidtv extend [MIN]   add MIN minutes to today's allowance (default 60;
                             negative removes time)
   sudo kidtv unlock [MIN]   ignore quiet windows for MIN minutes (default 60)
@@ -48,6 +50,10 @@ from datetime import time as dtime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# Release id: YYYY.MM.DD.N = release date + number of the release on that date.
+# Keep it identical in kidtv.py (here and in the docstring), kidtv.service and README.md.
+RELEASE = "2026.12.20.2"
+
 # ----------------------------------------------------------------- settings
 STATE_FILE = Path(os.environ.get("KIDTV_STATE", "/var/lib/kidtv/state.json"))
 CONFIG_FILE = Path(os.environ.get("KIDTV_CONFIG", str(STATE_FILE.with_name("config.json"))))
@@ -76,7 +82,8 @@ DEFAULTS = {
 # --------------------------------------------------------------------------
 
 # Values only the daemon knows; shown on the web page.
-LIVE = {"pending": 0.0, "playing": False, "players": 0}
+LIVE = {"pending": 0.0, "playing": False, "players": 0,
+        "last_play": 0.0}            # epoch time of the last counted second of playback
 
 
 def log(msg):
@@ -96,7 +103,8 @@ def _fresh(day):
     return {"date": day, "used": 0.0, "bonus_min": 0, "unlock_until": 0.0,
             "slice_used": 0.0,       # seconds played in the current watching slice
             "slice_bonus_min": 0,    # parent's "+5 min" on the current slice
-            "break_until": 0.0}      # epoch time when the running break ends
+            "break_until": 0.0,      # epoch time when the running break ends
+            "last_play": 0.0}        # epoch time of the last counted second of playback
 
 
 def load():
@@ -262,19 +270,28 @@ def allowance_sec(st, cfg):
     return max(0, cfg["daily_allowance_min"] + st["bonus_min"]) * 60
 
 
-def block_reason(st, pending, now, cfg):
-    """None if playback is allowed right now, else a short reason."""
+def block_reasons(st, pending, now, cfg):
+    """Every reason why playback is blocked right now, as (kind, text) pairs, in
+    priority order. kind is "quiet", "allowance" or "break"; they can all apply at once."""
+    found = []
     if time.time() >= st["unlock_until"]:
         for w in cfg["blocked_windows"]:
             s, e = parse_window(w)
             if in_window(now.time(), s, e):
-                return f"quiet time {fmt_window(s, e)}"
+                found.append(("quiet", f"quiet time {fmt_window(s, e)}"))
+                break
     if st["used"] + pending >= allowance_sec(st, cfg):
-        return "daily allowance used up"
+        found.append(("allowance", "daily allowance used up"))
     # Rest break. Parent's "extend" / "unlock" do not skip it; only skip-break does.
     if cfg["breaks_enabled"] and time.time() < st["break_until"]:
-        return f"rest time until {datetime.fromtimestamp(st['break_until']):%H:%M}"
-    return None
+        found.append(("break", f"rest time until {datetime.fromtimestamp(st['break_until']):%H:%M}"))
+    return found
+
+
+def block_reason(st, pending, now, cfg):
+    """None if playback is allowed right now, else the main (first) reason."""
+    found = block_reasons(st, pending, now, cfg)
+    return found[0][1] if found else None
 
 
 def slice_sec(st, cfg):
@@ -291,19 +308,23 @@ def status_dict():
     cfg, st, now = load_config(), load(), datetime.now()
     used = st["used"] + LIVE["pending"]
     allowance = allowance_sec(st, cfg)
+    reasons = block_reasons(st, LIVE["pending"], now, cfg)
     return {
         "time": now.strftime("%H:%M"),
         "used_sec": int(used),
         "allowance_sec": allowance,
         "left_sec": int(max(0, allowance - used)),
         "bonus_min": st["bonus_min"],
+        "release": RELEASE,
         "unlock_left_sec": int(max(0, st["unlock_until"] - time.time())),
         "breaks_enabled": cfg["breaks_enabled"],
         "slice_used_sec": int(st["slice_used"] + LIVE["pending"]),
         "slice_len_sec": slice_sec(st, cfg),
         "break_left_sec": (int(max(0, st["break_until"] - time.time()))
                            if cfg["breaks_enabled"] else 0),
-        "blocked": block_reason(st, LIVE["pending"], now, cfg),
+        "blocked": reasons[0][1] if reasons else None,
+        "blocked_by": [kind for kind, _ in reasons],     # any of: quiet, allowance, break
+        "reasons": [text for _, text in reasons],
         "playing": LIVE["playing"],
         "players": LIVE["players"],
     }
@@ -407,19 +428,33 @@ class Watcher:
         """Write the not-yet-saved playing seconds to the state file."""
         p, LIVE["pending"] = LIVE["pending"], 0.0
         if p > 0:
+            lp = LIVE["last_play"]
+
             def add(s):
                 s["used"] += p
+                s["last_play"] = max(s["last_play"], lp)
                 if cfg["breaks_enabled"]:
                     s["slice_used"] += p
             update(add)
 
+    def rested_on_his_own(self, st, cfg):
+        """True if a started slice is still unfinished, but the kid has not played
+        anything for a whole rest time (he paused it himself and went away).
+        That counts as a rest: the next playback must start a fresh slice."""
+        if st["slice_used"] <= 0 and LIVE["pending"] <= 0:
+            return False                 # nothing watched yet in this slice (a parent's +5 stays)
+        last = max(st["last_play"], LIVE["last_play"])
+        return last > 0 and time.time() - last >= cfg["rest_min"] * 60
+
     def start_break(self, cfg):
         """The watching slice is over: save the time, start a fresh break."""
         p, LIVE["pending"] = LIVE["pending"], 0.0
+        lp = LIVE["last_play"]
         until = time.time() + cfg["rest_min"] * 60
 
         def begin(s):
             s["used"] += p
+            s["last_play"] = max(s["last_play"], lp)
             s["slice_used"] = 0.0
             s["slice_bonus_min"] = 0
             s["break_until"] = until
@@ -434,6 +469,12 @@ class Watcher:
         dt = min(now_m - self.last, 5.0)
         self.last = now_m
         st = load()
+        if cfg["breaks_enabled"] and self.rested_on_his_own(st, cfg):
+            self.flush(cfg)              # the played seconds stay in "used" ...
+            update(lambda s: s.update(slice_used=0.0, slice_bonus_min=0))   # ... the slice starts over
+            st = load()
+            self.slice_warned = False
+            log(f"no playback for {cfg['rest_min']} min - counted as rest, fresh watching slice")
         reason = block_reason(st, LIVE["pending"], now, cfg)
         players = chrome_players(user)
         playing = [p for p in players if player_status(user, p) == "Playing"]
@@ -442,6 +483,7 @@ class Watcher:
 
         if playing and not reason:
             LIVE["pending"] += dt
+            LIVE["last_play"] = time.time()
             allow_left = allowance_sec(st, cfg) - st["used"] - LIVE["pending"]
             self.warned = {w for w in self.warned if allow_left <= w * 60}  # re-arm after extend
             for w in cfg["warn_at_min"]:
@@ -492,7 +534,7 @@ def cmd_run():
         log(f"WARNING: user '{cfg['kid_user']}' does not exist - fix it on the web page")
     breaks = (f"breaks {cfg['watch_slice_min']}/{cfg['rest_min']} min"
               if cfg["breaks_enabled"] else "breaks off")
-    log(f"kidtv started: user '{cfg['kid_user']}', {cfg['daily_allowance_min']} min/day, "
+    log(f"kidtv {RELEASE} started: user '{cfg['kid_user']}',{cfg['daily_allowance_min']} min/day, "
         f"quiet {cfg['blocked_windows']}, {breaks}")
     start_web()
 
@@ -534,7 +576,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/":
-            self._reply(200, PAGE, "text/html; charset=utf-8")
+            self._reply(200, PAGE.replace("__RELEASE__", RELEASE), "text/html; charset=utf-8")
         elif path == "/api/status":
             self._reply(200, status_dict())
         elif path == "/api/config":
@@ -593,13 +635,17 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Kid TV</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#1c1e21;--mut:#6b7280;--acc:#2563eb;--ok:#16a34a;--bad:#dc2626;--bd:#e5e7eb}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#1a1d24;--fg:#e8eaed;--mut:#9aa0a6;--acc:#60a5fa;--ok:#4ade80;--bad:#f87171;--bd:#2a2e37}}
+:root{--bg:#f4f5f7;--card:#fff;--fg:#1c1e21;--mut:#6b7280;--acc:#2563eb;--ok:#16a34a;--bad:#dc2626;--bd:#e5e7eb;--hl:#fff3b0;--hlbd:#e6b800}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#1a1d24;--fg:#e8eaed;--mut:#9aa0a6;--acc:#60a5fa;--ok:#4ade80;--bad:#f87171;--bd:#2a2e37;--hl:#4a3d05;--hlbd:#d9a900}}
 *{box-sizing:border-box}
 body{margin:0 auto;max-width:520px;padding:12px;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
 h1{font-size:1.25rem;margin:8px 4px 12px}
 h2{font-size:1rem;margin:0 0 10px}
 .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:14px;margin-bottom:12px}
+.card.hl{background:var(--hl);border:2px solid var(--hlbd);padding:13px}
+.card.hl h2::after{content:" · active now";font-weight:400;color:var(--mut)}
+.card.hl button{border-color:var(--hlbd)}
+.card.hl .mut{color:var(--fg)}
 .big{font-size:2.6rem;font-weight:700;line-height:1.1}
 .mut{color:var(--mut);font-size:.9rem}
 .badge{display:inline-block;padding:4px 10px;border-radius:99px;font-size:.9rem;font-weight:600;margin-bottom:8px;border:1px solid currentColor}
@@ -633,7 +679,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
   <div class="mut" id="extra"></div>
 </div>
 
-<div class="card">
+<div class="card" id="card-allowance">
   <h2>Add time today</h2>
   <div class="row">
     <button class="p" onclick="act('/api/extend',{minutes:15},'+15 min')">+15 min</button>
@@ -647,7 +693,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
   </div>
 </div>
 
-<div class="card">
+<div class="card" id="card-break">
   <h2>Rest breaks</h2>
   <div class="mut">Eye rest between watching slices:</div>
   <div class="row">
@@ -656,7 +702,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
   </div>
 </div>
 
-<div class="card">
+<div class="card" id="card-quiet">
   <h2>Sleep / nap times</h2>
   <div class="mut">Allow TV during the quiet windows for a while:</div>
   <div class="row">
@@ -707,6 +753,7 @@ label.c{display:flex;gap:8px;align-items:center;font-weight:400}
     <div class="row"><button class="p" type="submit">Save settings</button></div>
   </form>
 </div>
+<div class="mut" style="text-align:center;margin:4px 0 20px">kidtv release __RELEASE__</div>
 <div id="toast"></div>
 
 <script>
@@ -728,8 +775,12 @@ function render(s){
   $('#allow').textContent=fmt(s.allowance_sec);
   $('#barfill').style.width=(s.allowance_sec?Math.min(100,100*s.used_sec/s.allowance_sec):100)+'%';
   const b=$('#state');
-  if(s.blocked){b.textContent='⛔ Blocked: '+s.blocked;b.className='badge bad'}
+  const by=s.blocked_by||[];
+  if(s.blocked){b.textContent='⛔ Blocked: '+(s.reasons&&s.reasons.length?s.reasons.join(' · '):s.blocked);b.className='badge bad'}
   else{b.textContent='✅ TV allowed';b.className='badge ok'}
+  $('#card-allowance').classList.toggle('hl',by.includes('allowance'));
+  $('#card-break').classList.toggle('hl',by.includes('break'));
+  $('#card-quiet').classList.toggle('hl',by.includes('quiet'));
   const sl=$('#slice');
   if(!s.breaks_enabled)sl.textContent='';
   else if(s.break_left_sec>0)sl.textContent='😴 Rest break: '+mmss(s.break_left_sec)+' left';
@@ -818,6 +869,9 @@ def cmd_status():
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd in ("version", "--version", "-V"):
+        print(f"kidtv {RELEASE}")
+        return
     default = {"extend": 60, "unlock": 60, "extend-slice": 5}.get(cmd)
     try:
         arg = int(argv[2]) if len(argv) > 2 else default
