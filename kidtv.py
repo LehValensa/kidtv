@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """kidtv - limit Chrome video playback for one Linux user (MPRIS / playerctl).
-Release: 2026.12.20.2
+Release: 2026.12.28.2
 
-Runs as a root systemd service, so the kid (a normal user) can neither stop it
-nor edit its state. It talks to the kid's session D-Bus through `runuser`,
-and pauses Chrome whenever playback is not allowed:
+Runs as a systemd USER service of the kid's own account (no root, no sudo),
+from the folder it is installed in. It talks to that account's session D-Bus.
+Settings and counters are kept in the "data" folder next to this file.
+It pauses Chrome whenever playback is not allowed:
   - inside the quiet windows (sleep / nap), or
   - after the daily allowance has been used up, or
   - during a rest break (eye rest): after each watching slice (default 20 min)
@@ -16,24 +17,26 @@ A small web page (default port 8731) lets a parent see the status, add time,
 lift quiet times, end a break early and change all settings from a phone.
 
 Usage:
-  kidtv run             daemon + web page (used by the systemd unit)
-  kidtv status          used / left today and whether playback is allowed now
-  kidtv version         print the release id
-  sudo kidtv extend [MIN]   add MIN minutes to today's allowance (default 60;
+  kidtv run                 daemon + web page (used by the systemd unit)
+  kidtv status              used / left today and whether playback is allowed now
+  kidtv version             print the release id
+  kidtv extend [MIN]        add MIN minutes to today's allowance (default 60;
                             negative removes time)
-  sudo kidtv unlock [MIN]   ignore quiet windows for MIN minutes (default 60)
-  sudo kidtv lock           cancel unlock
-  sudo kidtv reset          set today's used time back to 0
-  sudo kidtv skip-break     end the running rest break now (starts a fresh slice)
-  sudo kidtv extend-slice [MIN]   make the current watching slice MIN minutes
-                            longer (default 5; not during a break)
+  kidtv unlock [MIN]        ignore quiet windows for MIN minutes (default 60)
+  kidtv lock                cancel unlock
+  kidtv reset               set today's used time back to 0
+  kidtv skip-break          end the running rest break now (starts a fresh slice)
+  kidtv extend-slice [MIN]  make the current watching slice MIN minutes longer
+                            (default 5; not during a break)
 
 Environment (set in the systemd unit):
   KIDTV_PORT   web port           (default 8731)
   KIDTV_BIND   web bind address   (default 0.0.0.0)
-  KIDTV_USER   kid's account, only the first-run default; later set on the web page
-  KIDTV_STATE / KIDTV_CONFIG   file locations (default /var/lib/kidtv/...)
+  KIDTV_USER   kid's account, only the first-run default (default: the account
+               that runs the service); later set on the web page
+  KIDTV_STATE / KIDTV_CONFIG   file locations (default <this folder>/data/...)
 """
+import contextlib
 import copy
 import fcntl
 import json
@@ -52,10 +55,11 @@ from pathlib import Path
 
 # Release id: YYYY.MM.DD.N = release date + number of the release on that date.
 # Keep it identical in kidtv.py (here and in the docstring), kidtv.service and README.md.
-RELEASE = "2026.12.20.2"
+RELEASE = "2026.12.28.2"
 
 # ----------------------------------------------------------------- settings
-STATE_FILE = Path(os.environ.get("KIDTV_STATE", "/var/lib/kidtv/state.json"))
+BASE_DIR = Path(__file__).resolve().parent          # the project folder, e.g. /home/sofy/kidtv
+STATE_FILE = Path(os.environ.get("KIDTV_STATE", str(BASE_DIR / "data" / "state.json")))
 CONFIG_FILE = Path(os.environ.get("KIDTV_CONFIG", str(STATE_FILE.with_name("config.json"))))
 WEB_BIND = os.environ.get("KIDTV_BIND", "0.0.0.0")
 WEB_PORT = int(os.environ.get("KIDTV_PORT", "8731"))
@@ -64,9 +68,19 @@ PLAYER_PREFIXES = ("chrome", "chromium")       # MPRIS names to control
 POLL_SECONDS = 2
 ESCALATE_WINDOW_SEC = 60                       # "N pauses within this many seconds"
 
+
+def _default_kid_user():
+    """The account that runs the service (it can only control its own session)."""
+    try:
+        name = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return "sofy"
+    return name if os.geteuid() != 0 else "sofy"
+
+
 # Defaults for everything that can be changed on the web page.
 DEFAULTS = {
-    "kid_user": os.environ.get("KIDTV_USER", "sofy"),
+    "kid_user": os.environ.get("KIDTV_USER") or _default_kid_user(),
     "daily_allowance_min": 120,                # per day, resets at midnight
     "blocked_windows": ["21:00-07:00",         # sleep
                         "13:00-15:00"],        # nap
@@ -121,11 +135,23 @@ def load():
     return st
 
 
+@contextlib.contextmanager
+def _locked(path):
+    """Exclusive lock on the directory of `path`, so the daemon, web page and CLI never
+    write at the same time. (The directory is locked, not a separate lock file, so no
+    stray file can end up owned by the wrong user.)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def update(fn):
     """Locked read-modify-write, so the daemon, web page and CLI don't clash."""
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(STATE_FILE) + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _locked(STATE_FILE):
         st = load()
         fn(st)
         _atomic_write(STATE_FILE, json.dumps(st))
@@ -178,6 +204,9 @@ def validate_config(data, check_user=True):
             raise ValueError(f"No such Linux user: '{user}'")
         if pw.pw_uid == 0:
             raise ValueError("The kid's account cannot be root")
+        problem = control_problem(pw.pw_uid)
+        if problem:
+            raise ValueError(problem)
     cfg["kid_user"] = user
 
     try:
@@ -251,9 +280,7 @@ def save_config(changes):
     merged = load_config()
     merged.update({k: v for k, v in changes.items() if k in DEFAULTS})
     cfg = validate_config(merged, check_user=True)
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(str(CONFIG_FILE) + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _locked(CONFIG_FILE):
         _atomic_write(CONFIG_FILE, json.dumps(cfg, indent=2))
     log(f"settings saved: {cfg}")
     return cfg
@@ -371,18 +398,38 @@ def do_extend_slice(minutes):
 
 
 # ----------------------------------------------------------------- players
+def control_problem(uid):
+    """Why this process cannot control the session of the user with this uid (or None).
+    A regular account can only control its own session; root can control any."""
+    me = os.geteuid()
+    if me == 0 or me == uid:
+        return None
+    try:
+        who = pwd.getpwuid(me).pw_name
+    except KeyError:
+        who = str(me)
+    return (f"The service runs as '{who}', so it can only control that account's session. "
+            f"To control another account, run the service as that account.")
+
+
 def run_as_kid(user, args, timeout=5):
-    """Run a command as the kid, with access to the kid's session D-Bus."""
+    """Run a command as the kid, with access to the kid's session D-Bus.
+    Normal setup: the service runs as the kid itself, so the command is started directly.
+    Started as root, `runuser` switches to the kid."""
     try:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return None
+    if control_problem(uid):
+        return None                  # reported at startup and when saving settings
     rt = f"/run/user/{uid}"
     if not os.path.exists(f"{rt}/bus"):
         return None                  # kid not logged in
-    cmd = ["runuser", "-u", user, "--", "env",
-           f"XDG_RUNTIME_DIR={rt}",
-           f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus", *args]
+    env = [f"XDG_RUNTIME_DIR={rt}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={rt}/bus"]
+    if os.geteuid() == uid:
+        cmd = ["env", *env, *args]
+    else:
+        cmd = ["runuser", "-u", user, "--", "env", *env, *args]
     try:
         return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except (subprocess.TimeoutExpired, OSError):
@@ -529,13 +576,19 @@ class Watcher:
 def cmd_run():
     cfg = load_config()
     try:
-        pwd.getpwnam(cfg["kid_user"])
+        problem = control_problem(pwd.getpwnam(cfg["kid_user"]).pw_uid)
+        if problem:
+            log(f"WARNING: {problem} Fix the account on the web page or in the service file.")
     except KeyError:
         log(f"WARNING: user '{cfg['kid_user']}' does not exist - fix it on the web page")
+    try:
+        me = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        me = str(os.geteuid())
     breaks = (f"breaks {cfg['watch_slice_min']}/{cfg['rest_min']} min"
               if cfg["breaks_enabled"] else "breaks off")
-    log(f"kidtv {RELEASE} started: user '{cfg['kid_user']}',{cfg['daily_allowance_min']} min/day, "
-        f"quiet {cfg['blocked_windows']}, {breaks}")
+    log(f"kidtv {RELEASE} started as user '{me}': kid's account '{cfg['kid_user']}', "
+        f"{cfg['daily_allowance_min']} min/day, quiet {cfg['blocked_windows']}, {breaks}")
     start_web()
 
     watcher = Watcher()
@@ -867,11 +920,28 @@ def cmd_status():
     print(f"Right now  : {'BLOCKED - ' + s['blocked'] if s['blocked'] else 'playback allowed'}")
 
 
+def act_as_state_owner():
+    """With `sudo kidtv ...`, switch to the owner of the state directory (the service
+    user), so files written by the command keep the owner the service needs."""
+    if os.geteuid() != 0:
+        return
+    try:
+        owner = STATE_FILE.parent.stat()
+    except OSError:
+        return
+    if owner.st_uid != 0:
+        os.setgroups([])
+        os.setgid(owner.st_gid)
+        os.setuid(owner.st_uid)
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd in ("version", "--version", "-V"):
         print(f"kidtv {RELEASE}")
         return
+    if cmd != "run":
+        act_as_state_owner()
     default = {"extend": 60, "unlock": 60, "extend-slice": 5}.get(cmd)
     try:
         arg = int(argv[2]) if len(argv) > 2 else default
@@ -900,7 +970,7 @@ def main(argv):
         else:
             sys.exit(__doc__)
     except PermissionError:
-        sys.exit("Permission denied - run this command with sudo.")
+        sys.exit(f"Permission denied in {STATE_FILE.parent} - run this command as the account that owns that folder.")
     except ValueError as exc:
         sys.exit(str(exc))
 

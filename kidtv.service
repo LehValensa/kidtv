@@ -1,20 +1,19 @@
-# kidtv release: 2026.12.20.2
+# kidtv release: 2026.12.28.2
+# systemd USER unit (no root, no sudo). Install it as the child's user:
+#   mkdir -p ~/.config/systemd/user && cp ~/kidtv/kidtv.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now kidtv
 [Unit]
 Description=Limit kid's Chrome playback (MPRIS) with web control page
-After=network.target
 
 [Service]
-# Only the first-run default: the account is changed later on the web page.
-Environment=KIDTV_USER=sofy
 # Web control page: http://<server>:8731/
 Environment=KIDTV_PORT=8731
 Environment=KIDTV_BIND=0.0.0.0
-ExecStart=/usr/bin/python3 /usr/local/bin/kidtv run
+# %h is the home directory of the user: the project lives in ~/kidtv
+ExecStart=/usr/bin/python3 %h/kidtv/kidtv.py run
 Restart=always
 RestartSec=3
-# creates /var/lib/kidtv owned by root (the kid cannot edit state or settings)
-StateDirectory=kidtv
-StateDirectoryMode=0755
+NoNewPrivileges=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

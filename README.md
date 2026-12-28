@@ -1,8 +1,8 @@
 # kidtv - Chrome TV time limiter for Ubuntu
 
-**Release: 2026.12.20.2** (see [Release id](#release-id))
+**Release: 2026.12.28.2** (see [Release id](#release-id))
 
-> **AI-generated project.** The code and this documentation were written by an AI assistant (Claude, by Anthropic) in a conversation with the project owner. The prompts that produced it are listed in the [Prompt log](#prompt-log). The service runs as root, so read the code before installing it on your own machine.
+> **AI-generated project.** The code and this documentation were written by an AI assistant (Claude, by Anthropic) in a conversation with the project owner. The prompts that produced it are listed in the [Prompt log](#prompt-log). The service runs as a regular user (not root) and controls that user's desktop session, so read the code before installing it on your own machine.
 
 Limits how long a child can watch video in Chrome (YouTube, YouTube Kids, anything that plays media) on an Ubuntu machine, without touching the network. The machine can keep working as a media server while the child's playback is paused when time is up.
 
@@ -11,7 +11,7 @@ Limits how long a child can watch video in Chrome (YouTube, YouTube Kids, anythi
 - **Rest breaks** for the eyes: after each watching slice (default 20 min) playback is paused for a rest time (default 15 min). Both are configurable.
 - **Easy extension** from a phone: add time, lift the quiet windows for a while, end a break early, or make the current slice longer.
 - **Web page** for status, daily actions and all settings. No password (see [Security](#security)).
-- Runs as a root `systemd` service, so the child's account cannot stop it or change its settings.
+- Runs as a `systemd` **user** service of the child's own account, from the folder `~/kidtv` (for example `/home/sofy/kidtv`). **No root and no `sudo`** to run or control it. See [Security](#security).
 
 ## How it works
 
@@ -46,35 +46,58 @@ Turn the feature off with the *Rest breaks* checkbox in the settings.
 
 ## Requirements
 
-- Ubuntu (any version with systemd and a desktop session for the child's account)
+- Ubuntu with systemd and a desktop session for the child's account (default account `sofy`, home folder `/home/sofy`)
 - Python 3 (standard library only)
-- `playerctl` and `libnotify-bin` (for `notify-send`)
+- `playerctl` and `libnotify-bin` (for `notify-send`), installed once with `sudo apt install playerctl libnotify-bin`. This is the only administrator step, and it is not needed again
 - Chrome or Chromium running in the child's own desktop session
-- The child's account is a normal user **without `sudo`**
+
+Everything else runs as the child's own user from the folder `~/kidtv`: **no root and no `sudo`**.
 
 ## Install
 
-Copy the files to the machine, then:
+All commands below are run as the child's user (`sofy`), without `sudo`.
+
+**1. Put the project in `~/kidtv`:**
 
 ```bash
-sudo apt install playerctl libnotify-bin
-
-sudo install -m 755 kidtv.py /usr/local/bin/kidtv
-sudo cp kidtv.service /etc/systemd/system/
-
-sudo systemctl daemon-reload
-sudo systemctl enable --now kidtv
+cd ~
+unzip kidtv.zip               # creates ~/kidtv with kidtv.py, kidtv.service and README.md
+chmod +x ~/kidtv/kidtv.py
 ```
 
-Check that it runs:
+**2. Add the `kidtv` command (optional shortcut):**
 
 ```bash
-systemctl status kidtv
-journalctl -u kidtv -f
+mkdir -p ~/.local/bin
+ln -sf ~/kidtv/kidtv.py ~/.local/bin/kidtv
+```
+
+Open a new terminal (or log in again) if `kidtv` is not found afterwards. Without the shortcut, use `~/kidtv/kidtv.py status` instead of `kidtv status`.
+
+**3. Install and start the user service** (the unit file is configured in `~/.config/systemd/user/`):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp ~/kidtv/kidtv.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now kidtv
+```
+
+**4. Check that it runs:**
+
+```bash
+systemctl --user status kidtv
+journalctl --user -u kidtv -f
 kidtv status
 ```
 
 Then open `http://<server-ip>:8731/` on your phone.
+
+The service starts when `sofy` logs in. If `sofy` logs in automatically on the media server, that is all you need. To start it at boot without a login, run `loginctl enable-linger sofy` once (on some systems this asks for administrator rights; skip it if you do not need it).
+
+If the project is not in `~/kidtv`, change the path in the `ExecStart=` line of the unit file.
+
+The settings and today's counters are kept in `~/kidtv/data/`. It is created on first use.
 
 ### Check that Chrome is visible first
 
@@ -90,25 +113,45 @@ If the player name does not start with `chrome` or `chromium`, `kidtv` will not 
 
 ### Update to a new version
 
+Unzip the new `kidtv.zip` over the old folder. It only contains the three program files, so `~/kidtv/data/` (settings and counters) is not touched:
+
 ```bash
-sudo install -m 755 kidtv.py /usr/local/bin/kidtv
-sudo cp kidtv.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl restart kidtv
+cd ~
+unzip -o kidtv.zip
+cp ~/kidtv/kidtv.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user restart kidtv
 kidtv version        # should show the release id of the files you copied
 ```
 
-Settings and today's counters are kept.
+An existing install that updates from a version without rest breaks gets the new settings at their defaults, so **rest breaks (20 min watching, 15 min rest) are on right after such an update**. Untick *Rest breaks* on the web page to turn them off.
 
-An existing install that updates from a version without rest breaks gets the new settings at their defaults, so **rest breaks (20 min watching, 15 min rest) are on right after the update**. Untick *Rest breaks* on the web page to turn them off.
+### Moving from the old system-wide service
+
+Releases up to `2026.12.28.1` ran as a system service (`/etc/systemd/system/kidtv.service`, program in `/usr/local/bin`, data in `/var/lib/kidtv`). Switching to the user service needs `sudo` **once**, to remove the old service:
+
+```bash
+# 1. stop and remove the old system service (administrator rights, once)
+sudo systemctl disable --now kidtv
+sudo rm /etc/systemd/system/kidtv.service /usr/local/bin/kidtv
+sudo systemctl daemon-reload
+
+# 2. keep the settings and today's counters
+mkdir -p ~/kidtv/data
+cp /var/lib/kidtv/config.json /var/lib/kidtv/state.json ~/kidtv/data/
+
+# 3. install the new version: steps 1-4 of "Install" above (no sudo)
+```
+
+After checking that the new service works, `sudo rm -r /var/lib/kidtv` removes the old data.
 
 ### Uninstall
 
 ```bash
-sudo systemctl disable --now kidtv
-sudo rm /etc/systemd/system/kidtv.service /usr/local/bin/kidtv
-sudo rm -r /var/lib/kidtv
-sudo systemctl daemon-reload
+systemctl --user disable --now kidtv
+rm ~/.config/systemd/user/kidtv.service ~/.local/bin/kidtv
+systemctl --user daemon-reload
+rm -r ~/kidtv            # the program and its data
 ```
 
 ## Using the web page
@@ -129,26 +172,28 @@ Open `http://<server-ip>:8731/` and bookmark it on your phone. It refreshes ever
 
 ## Command line
 
+Run these as the child's user (`sofy`), for example in an SSH session. No `sudo`.
+
 ```bash
-kidtv status            # used / left today, blocked or not
-kidtv version           # the release id, for example "kidtv 2026.12.20.2"
-sudo kidtv extend 60    # +60 minutes today (a negative number removes time)
-sudo kidtv unlock 90    # ignore the quiet windows for 90 minutes
-sudo kidtv lock         # cancel unlock
-sudo kidtv reset        # set today's used time back to 0
-sudo kidtv skip-break   # end the running rest break now (starts a fresh slice)
-sudo kidtv extend-slice 5   # make the current watching slice 5 minutes longer (default 5)
+kidtv status                # used / left today, blocked or not
+kidtv version               # the release id, for example "kidtv 2026.12.28.2"
+kidtv extend 60             # +60 minutes today (a negative number removes time)
+kidtv unlock 90             # ignore the quiet windows for 90 minutes
+kidtv lock                  # cancel unlock
+kidtv reset                 # set today's used time back to 0
+kidtv skip-break            # end the running rest break now (starts a fresh slice)
+kidtv extend-slice 5        # make the current watching slice 5 minutes longer (default 5)
 ```
 
 The command line shows and changes the same state as the web page.
 
 ## Settings
 
-Changed on the web page (stored in `/var/lib/kidtv/config.json`). The daemon picks changes up within about 2 seconds, with no restart.
+Changed on the web page (stored in `~/kidtv/data/config.json`). The daemon picks changes up within about 2 seconds, with no restart.
 
 | Setting | Default | Notes |
 |---|---|---|
-| Kid's Linux account | `sofy` | Must exist, cannot be `root`. The first-run default comes from `KIDTV_USER` in the service file |
+| Kid's Linux account | the account that runs the service (`sofy`) | Must exist, cannot be `root`. A user service can only control its own account, so this must be the same account. The first-run default can be set with `KIDTV_USER` in the unit file |
 | Daily allowance (minutes) | `120` | 0-1440 |
 | Quiet windows | `21:00-07:00`, `13:00-15:00` | One per line, `HH:MM-HH:MM`. A window may cross midnight |
 | Warn when minutes left | `10, 2` | A short on-screen notification. Empty for no warnings |
@@ -160,19 +205,19 @@ Changed on the web page (stored in `/var/lib/kidtv/config.json`). The daemon pic
 | ...after this many pauses within a minute | `5` | 2-50 |
 | Chrome process name | `chrome` | `chrome` for Google Chrome, `chromium` for Chromium. Only used when closing Chrome |
 
-Defaults apply when `config.json` does not exist yet, and to any setting that is missing from it (for example after an update that adds new settings). Values already saved are kept: change them on the web page, or delete `/var/lib/kidtv/config.json` and restart to go back to all defaults.
+Defaults apply when `config.json` does not exist yet, and to any setting that is missing from it (for example after an update that adds new settings). Values already saved are kept: change them on the web page, or delete `~/kidtv/data/config.json` and restart the service to go back to all defaults.
 
 ### Service environment variables
 
-Set in `kidtv.service` (run `sudo systemctl daemon-reload && sudo systemctl restart kidtv` after changing).
+Set in the unit file `~/.config/systemd/user/kidtv.service` (run `systemctl --user daemon-reload && systemctl --user restart kidtv` after changing).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `KIDTV_USER` | `sofy` | First-run default for the kid's account |
+| `KIDTV_USER` | the account that runs the service | First-run default for the kid's account |
 | `KIDTV_PORT` | `8731` | Web page port |
 | `KIDTV_BIND` | `0.0.0.0` | Web page address. Use a LAN address or `127.0.0.1` to restrict it |
-| `KIDTV_STATE` | `/var/lib/kidtv/state.json` | Daily counters |
-| `KIDTV_CONFIG` | `/var/lib/kidtv/config.json` | Settings |
+| `KIDTV_STATE` | `~/kidtv/data/state.json` (next to the program) | Daily counters |
+| `KIDTV_CONFIG` | `~/kidtv/data/config.json` | Settings |
 
 ## Home Assistant
 
@@ -209,22 +254,29 @@ POST requests must have `Content-Type: application/json`.
 
 | Path | Purpose |
 |---|---|
-| `/usr/local/bin/kidtv` | The program (daemon, web page and command line in one file) |
-| `/etc/systemd/system/kidtv.service` | systemd unit |
-| `/var/lib/kidtv/config.json` | Settings (root-owned) |
-| `/var/lib/kidtv/state.json` | Today's used time, bonuses, current slice and running break (root-owned) |
+| `~/kidtv/kidtv.py` | The program (daemon, web page and command line in one file) |
+| `~/kidtv/kidtv.service` | The unit file shipped with the project |
+| `~/kidtv/README.md` | This file |
+| `~/kidtv/data/config.json` | Settings |
+| `~/kidtv/data/state.json` | Today's used time, bonuses, current slice and running break |
+| `~/.config/systemd/user/kidtv.service` | The installed user unit (a copy of `kidtv.service`) |
+| `~/.local/bin/kidtv` | Shortcut to `kidtv.py` for the command line (optional) |
 
 ## Troubleshooting
 
-**Playback is not paused.** Run `journalctl -u kidtv -f` while a video plays. If you never see `paused ...` lines when blocked, check `playerctl -l` as the child (see [above](#check-that-chrome-is-visible-first)). The child must be logged in to a desktop session: the service needs `/run/user/<uid>/bus`.
+**Playback is not paused.** Run `journalctl --user -u kidtv -f` while a video plays. If you never see `paused ...` lines when blocked, check `playerctl -l` as the child (see [above](#check-that-chrome-is-visible-first)). The child must be logged in to a desktop session: the service needs `/run/user/<uid>/bus`.
 
 **Time is not counted.** `kidtv status` shows "Used today". Only seconds with status *Playing* count. A paused or buffering tab does not.
 
-**TV is paused and the status says "rest time until ...".** That is a rest break. It ends at the shown time, or use **End break now** on the web page (`sudo kidtv skip-break`). To stop breaks completely, untick *Rest breaks* in the settings.
+**TV is paused and the status says "rest time until ...".** That is a rest break. It ends at the shown time, or use **End break now** on the web page (`kidtv skip-break`). To stop breaks completely, untick *Rest breaks* in the settings.
 
 **No notifications appear.** Install `libnotify-bin`. Pausing works without it. GNOME may show a notification for less than 10 seconds because it uses its own timeout. This is normal.
 
-**The web page does not open.** Check `ss -ltn | grep 8731` (is something else on the port?), `journalctl -u kidtv` for "web interface NOT started", and the firewall: `sudo ufw allow from 192.168.0.0/16 to any port 8731` (adjust the range to your network).
+**The web page does not open.** Check `ss -ltn | grep 8731` (is something else on the port?), `journalctl --user -u kidtv` for "web interface NOT started", and the firewall (a one-time administrator step, only if `ufw` is on): `sudo ufw allow from 192.168.0.0/16 to any port 8731` (adjust the range to your network).
+
+**Permission errors about `~/kidtv/data` in the log.** The folder must belong to the child's user (for example after a command was run with `sudo`): `sudo chown -R sofy: ~/kidtv`, then `systemctl --user restart kidtv`.
+
+**`systemctl --user` says "Failed to connect to bus".** You are not in a login session of that user (for example a plain `su`). Log in as `sofy` (or over SSH as `sofy`), or run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` first.
 
 **"No such Linux user" when saving settings.** The account name must match `getent passwd <name>` exactly.
 
@@ -235,9 +287,9 @@ POST requests must have `Content-Type: application/json`.
 This is designed for a small child, not a determined teenager.
 
 - The web page has **no password**. Anyone on your network who knows the address can use it. Keep the address off the child's devices.
-- The child's account must be a **normal user without `sudo`**, otherwise it could stop the service.
+- The service runs as the child's **own account**, so the child's session could, in principle, stop it or edit its files in `~/kidtv`. That is acceptable for a small child. Stronger protection would need the service and its files to belong to another account (for example a root service). This project's setup does not do that.
 - `kidtv` controls Chrome's media playback only. It does not block other browsers or players. Remove them or restrict the child's account if that matters.
-- The service runs as root so the settings and counters cannot be edited by the child. It only runs `playerctl`, `notify-send` and (optionally) `pkill` as the configured user.
+- The service does not need root or `sudo`. It only runs `playerctl`, `notify-send` and (optionally) `pkill` as its own user, and listens on a port above 1024.
 
 ## Limits
 
@@ -249,8 +301,8 @@ This is designed for a small child, not a determined teenager.
 
 Every file of the project carries the same release id: `kidtv.py`, `kidtv.service` and `README.md`.
 
-- **Format:** `YYYY.MM.DD.N` (calendar versioning): the release date, plus a number that counts the releases made on that date, starting at 1. For example `2026.12.20.2` is the second release made on 20 December 2026 (the first one that day ended in `.1`).
-- **Where to see it:** `kidtv version`, the footer of the web page, `release` in `/api/status`, and the first line of `journalctl -u kidtv` after a start.
+- **Format:** `YYYY.MM.DD.N` (calendar versioning): the release date, plus a number that counts the releases made on that date, starting at 1. For example `2026.12.28.2` is the second release made on 28 December 2026 (the first one that day ended in `.1`).
+- **Where to see it:** `kidtv version`, the footer of the web page, `release` in `/api/status`, and the first line of `journalctl --user -u kidtv` after a start.
 - **Where it is written:** at the top of `kidtv.service` and `README.md`, and in `kidtv.py` as `RELEASE` (and in its docstring). A new release changes all of them together.
 
 ## Prompt log
@@ -365,4 +417,16 @@ A few notes about possible bugs:
 ```text
 New feature request: highlight one of, or combination of, whatever event has happened:
 "rest breaks", "sleep/nap times", "Add time today" by yellow color. So it will be easier to find what time should be added if kid asks for extra time. Now only first row shows what is happening now (break, sleep time, or total time is over), then user should find corresponding button, which is inconvenient.
+```
+
+### Prompt 15
+
+```text
+change request: service should not run as root, but as regular user "sofy".
+```
+
+### Prompt 16
+
+```text
+no, service should run without any sudo commands. project files should reside in /home/sofy/kidtv directory. Service is configured in ~/.config/systemd/user/.service file.
 ```
